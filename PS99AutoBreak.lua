@@ -225,4 +225,5 @@ if CONFIG.SpyOnStart then startSpy() end
 
 local api = { Config = CONFIG, Start = start, Stop = stop, Discover = discover, Spy = startSpy }
 genv.__PS99AutoBreak = api
+print("[AutoBreak] loaded, press RightShift to toggle")
 return api
