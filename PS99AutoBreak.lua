@@ -13,9 +13,10 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 
 local CONFIG = {
-	-- [MISSING: from user] Names from `workspace` down to the folder holding breakables.
-	-- nil = unset (distinct from an empty table). Provenance: fill with the build/date you got it from.
-	BreakablesPath = nil, -- e.g. { "FolderA", "FolderB" }  <- fill from discover()
+	-- Names from `workspace` down to the folder holding breakables. nil = unset (distinct from an empty table).
+	-- [FROM USER LOG, discover + [coin] lines, build unknown] children of workspace.__THINGS.Coins are Folders
+	-- with attributes Health, ID, Area, Name (e.g. "Dark Tech Crate"). Picking this folder is my reading of that log.
+	BreakablesPath = { "__THINGS", "Coins" },
 
 	-- [MISSING: from user] Names from `game` down to the break/damage remote.
 	RemotePath = nil, -- e.g. { "ReplicatedStorage", "...", "..." }  <- fill from spy log
@@ -26,6 +27,9 @@ local CONFIG = {
 
 	-- [ASSUMPTION, uncalibrated] "Current zone" = within this many studs of your character.
 	ZoneRadius = 150,
+	-- [OPTIONAL] Only hit breakables whose Area attribute equals this (values seen in log: "Tech City", "Dark Tech", "Steampunk").
+	-- nil = no area filter, radius only. Set it to the area you are standing in.
+	AreaName = nil,
 	TickInterval = 0.25, -- seconds between sweeps
 	MaxPerTick = 20, -- hard bound per sweep
 	PerTargetCooldown = 0.2, -- seconds before re-hitting the same breakable
@@ -45,11 +49,17 @@ local function isFiniteVector(v)
 end
 
 local function positionOf(inst)
+	local target = inst
+	if inst:IsA("Folder") then
+		-- The breakables in the log are Folders; their contents were not shown, so use the first part found inside.
+		target = inst:FindFirstChildWhichIsA("BasePart", true)
+		if not target then return nil end
+	end
 	local pos
-	if inst:IsA("Model") then
-		pos = inst:GetPivot().Position
-	elseif inst:IsA("BasePart") then
-		pos = inst.Position
+	if target:IsA("Model") then
+		pos = target:GetPivot().Position
+	elseif target:IsA("BasePart") then
+		pos = target.Position
 	else
 		return nil
 	end
@@ -57,10 +67,10 @@ local function positionOf(inst)
 end
 
 -- Returns up to maxCount breakables within radius, nearest first.
-local function selectInZone(candidates, origin, radius, maxCount)
+local function selectInZone(candidates, origin, radius, maxCount, areaName)
 	local picked = {}
 	for _, inst in ipairs(candidates) do
-		local pos = positionOf(inst)
+		local pos = (areaName == nil or inst:GetAttribute("Area") == areaName) and positionOf(inst) or nil
 		if pos then
 			local dist = (pos - origin).Magnitude
 			if dist <= radius then
@@ -165,7 +175,7 @@ local function sweep()
 	local remote = resolvePath(game, CONFIG.RemotePath)
 	if not (folder and remote) then return end -- not found this frame; treated as failure, not zero
 
-	local targets = selectInZone(folder:GetChildren(), root.Position, CONFIG.ZoneRadius, CONFIG.MaxPerTick)
+	local targets = selectInZone(folder:GetChildren(), root.Position, CONFIG.ZoneRadius, CONFIG.MaxPerTick, CONFIG.AreaName)
 	local now = os.clock()
 	for _, target in ipairs(targets) do
 		if target.Parent and (not lastHit[target] or now - lastHit[target] >= CONFIG.PerTargetCooldown) then
