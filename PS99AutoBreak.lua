@@ -14,8 +14,9 @@ local UserInputService = game:GetService("UserInputService")
 
 local CONFIG = {
 	-- Names from `workspace` down to the folder holding breakables. nil = unset (distinct from an empty table).
-	-- [FROM USER LOG, discover + [coin] lines, build unknown] children of workspace.__THINGS.Coins are Folders
-	-- with attributes Health, ID, Area, Name (e.g. "Dark Tech Crate"). Picking this folder is my reading of that log.
+	-- [FROM USER LOG, build unknown] children of workspace.__THINGS.Coins are Folders with attributes Health, ID,
+	-- Area, Name (e.g. "Dark Tech Crate"). That log showed Tech City / Dark Tech / Steampunk areas, so it may come from
+	-- the main game and NOT from the PSX Classic world: UNVERIFIED for the event. Re-run discover() inside PSX Classic.
 	BreakablesPath = { "__THINGS", "Coins" },
 
 	-- [MISSING: from user] Names from `game` down to the break/damage remote.
@@ -121,12 +122,99 @@ end
 
 local spyActive = false
 local spyInstalled = false
-local function startSpy()
+local spyBaselineUntil = 0
+local spySeen = {} -- remote full names that fired during the idle baseline (treated as background noise)
+local spyPrinted = {} -- remote full name -> prints so far this run
+local SPY_MAX_PRINTS = 5 -- per remote, per run
+
+local function describe(v, depth)
+	local t = typeof(v)
+	if t == "Instance" then
+		return "Instance:" .. v:GetFullName()
+	elseif t == "table" then
+		if depth >= 2 then return "table:{...}" end
+		local parts, n = {}, 0
+		for k, val in pairs(v) do
+			n += 1
+			if n > 6 then
+				table.insert(parts, "...")
+				break
+			end
+			table.insert(parts, describe(k, depth + 1) .. "=" .. describe(val, depth + 1))
+		end
+		return "table:{" .. table.concat(parts, ", ") .. "}"
+	end
+	return t .. ":" .. tostring(v)
+end
+
+-- True if a call argument points at something inside the breakables folder (the instance itself, or a child's name/ID).
+local function mentionsBreakable(value, folder, depth)
+	local t = typeof(value)
+	if t == "Instance" then
+		return value == folder or value:IsDescendantOf(folder)
+	elseif t == "string" or t == "number" then
+		return folder:FindFirstChild(tostring(value)) ~= nil
+	elseif t == "table" and depth < 2 then
+		for k, v in pairs(value) do
+			if mentionsBreakable(k, folder, depth + 1) or mentionsBreakable(v, folder, depth + 1) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function logCall(self, method, ...)
+	local name = self:GetFullName()
+	if os.clock() < spyBaselineUntil then
+		spySeen[name] = true
+		return
+	end
+	local args = table.pack(...)
+	-- Show a call if its remote is new since the baseline, or if any argument points at a breakable.
+	local relevant = not spySeen[name]
+	if not relevant and CONFIG.BreakablesPath then
+		local folder = resolvePath(workspace, CONFIG.BreakablesPath)
+		if folder then
+			for i = 1, args.n do
+				if mentionsBreakable(args[i], folder, 0) then
+					relevant = true
+					break
+				end
+			end
+		end
+	end
+	if not relevant then return end
+	local count = (spyPrinted[name] or 0) + 1
+	spyPrinted[name] = count
+	if count > SPY_MAX_PRINTS then return end
+	local parts = {}
+	for i = 1, args.n do
+		table.insert(parts, describe(args[i], 0))
+	end
+	print(("[spy] %s :%s(%s)"):format(name, method, table.concat(parts, ", ")))
+end
+
+local function stopSpy()
+	spyActive = false
+	print("[spy] silenced")
+end
+
+-- baselineSeconds: idle time to learn background remotes before logging (default 5). Do not break anything during it.
+local function startSpy(baselineSeconds)
 	if not (hookmetamethod and getnamecallmethod) then
 		warn("[spy] executor has no hookmetamethod/getnamecallmethod, use a remote-spy tool instead")
 		return
 	end
+	local window = baselineSeconds or 5
+	spySeen = {}
+	spyPrinted = {}
+	spyBaselineUntil = os.clock() + window
 	spyActive = true
+	print(("[spy] learning background remotes for %d s, do NOT break anything yet"):format(window))
+	task.delay(window, function()
+		if spyActive then print("[spy] baseline done, break ONE breakable now") end
+	end)
 	if spyInstalled then return end
 	spyInstalled = true -- hook stays installed for the session; stopping only silences logging
 	local original
@@ -134,11 +222,7 @@ local function startSpy()
 		if spyActive and not (checkcaller and checkcaller()) then
 			local method = getnamecallmethod()
 			if (method == "FireServer" or method == "InvokeServer") and typeof(self) == "Instance" then
-				local parts = {}
-				for _, v in ipairs({ ... }) do
-					table.insert(parts, typeof(v) .. ":" .. tostring(v))
-				end
-				print(("[spy] %s :%s(%s)"):format(self:GetFullName(), method, table.concat(parts, ", ")))
+				pcall(logCall, self, method, ...) -- a logging error must never break the game's own call
 			end
 		end
 		return original(self, ...)
@@ -164,6 +248,7 @@ local connections = {}
 local enabled = false
 local accumulator = 0
 local lastHit = setmetatable({}, { __mode = "k" })
+local lastMissingWarn = -math.huge
 
 local function sweep()
 	local character = Players.LocalPlayer.Character
@@ -173,7 +258,15 @@ local function sweep()
 
 	local folder = resolvePath(workspace, CONFIG.BreakablesPath)
 	local remote = resolvePath(game, CONFIG.RemotePath)
-	if not (folder and remote) then return end -- not found this frame; treated as failure, not zero
+	if not (folder and remote) then
+		-- Not found this frame: treated as failure, not zero. Warn at most every 10 s so it is visible but not spammy.
+		local warnNow = os.clock()
+		if warnNow - lastMissingWarn >= 10 then
+			lastMissingWarn = warnNow
+			warn("[AutoBreak] breakables folder or remote not found at the configured paths (are you inside the PSX Classic world?)")
+		end
+		return
+	end
 
 	local targets = selectInZone(folder:GetChildren(), root.Position, CONFIG.ZoneRadius, CONFIG.MaxPerTick, CONFIG.AreaName)
 	local now = os.clock()
@@ -183,57 +276,4 @@ local function sweep()
 			local okArgs, args = pcall(function() return table.pack(CONFIG.BuildArgs(target)) end)
 			if okArgs then
 				local function send()
-					if CONFIG.RemoteKind == "FireServer" then
-						remote:FireServer(table.unpack(args, 1, args.n))
-					else
-						remote:InvokeServer(table.unpack(args, 1, args.n))
-					end
-				end
-				if CONFIG.RemoteKind == "InvokeServer" then
-					task.spawn(function() pcall(send) end) -- InvokeServer yields
-				else
-					pcall(send)
-				end
-			end
-		end
-	end
-end
-
-local function stop()
-	enabled = false
-	spyActive = false
-	for _, c in ipairs(connections) do c:Disconnect() end
-	table.clear(connections)
-	print("[AutoBreak] stopped")
-end
-
-local function start()
-	local missing = missingConfig()
-	if #missing > 0 then
-		warn("[AutoBreak] gated, still unset: " .. table.concat(missing, ", ") .. " (run discover() / enable SpyOnStart)")
-		return
-	end
-	enabled = true
-	print("[AutoBreak] running")
-end
-
-table.insert(connections, RunService.Heartbeat:Connect(function(dt)
-	if not enabled then return end
-	accumulator += dt
-	if accumulator < CONFIG.TickInterval then return end
-	accumulator = 0
-	local ok, err = pcall(sweep)
-	if not ok then warn("[AutoBreak] sweep error: " .. tostring(err)) end
-end))
-
-table.insert(connections, UserInputService.InputBegan:Connect(function(input, processed)
-	if processed or input.KeyCode ~= CONFIG.Hotkey then return end
-	if enabled then enabled = false; print("[AutoBreak] paused") else start() end
-end))
-
-if CONFIG.SpyOnStart then startSpy() end
-
-local api = { Config = CONFIG, Start = start, Stop = stop, Discover = discover, Spy = startSpy }
-genv.__PS99AutoBreak = api
-print("[AutoBreak] loaded, press RightShift to toggle")
-return api
+					if CONFIG.RemoteKind == "FireServer"
